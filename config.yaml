@@ -1,0 +1,265 @@
+# Configuration for Qwen3-8B-Base Fine-tuning on AI/Human Text Detection
+# Dataset: https://huggingface.co/datasets/codefactory4791/ai-human-text-detection-balanced
+# Model: https://huggingface.co/Qwen/Qwen3-8B-Base
+
+# =============================================================================
+# USAGE:
+#
+# Terminal (Recommended for RunPod):
+#   python train_qwen_script.py --config config.yaml
+#   
+#   Optional flags:
+#   --skip_pre_eval                    Skip pre-training evaluation
+#   --wandb_token YOUR_TOKEN           Provide W&B token directly
+#   --hf_token YOUR_HF_TOKEN           Provide HF token directly
+#
+# Jupyter Notebook:
+#   Open train_qwen_ai_detection.ipynb and run all cells
+#
+# =============================================================================
+
+# ==================== Model Configuration ====================
+model:
+  name: "Qwen/Qwen2.5-1.5B"  # OPTIMAL: Base model for classification (not Instruct!)
+  # Use BASE models for classification, not Instruct versions
+  # Instruct models are for text generation, Base models for classification
+  # Alternative options:
+  # "Qwen/Qwen2.5-0.5B" (too small for 2M samples, 15 domains)
+  # "Qwen/Qwen2.5-3B" (slower, marginal accuracy gain)
+  # "Qwen/Qwen3-8B-Base" (very slow: 0.02 it/s currently)
+  num_labels: 2
+  # Labels in the dataset
+  label_column: "label_generated"  # Column name for labels
+  text_column: "text"  # Column name for text input
+  labels:
+    - "AI_Generated"
+    - "Human_Written"
+
+# ==================== Dataset Configuration ====================
+dataset:
+  name: "codefactory4791/ai-human-text-detection-balanced"
+  # If splits exist in dataset, specify them. Otherwise, will create splits
+  train_split: "train"  # Change to null if no pre-defined split
+  validation_split: "validation"  # Change to null if no pre-defined split
+  test_split: "test"  # Change to null if no pre-defined split
+  # If splits don't exist, define split ratios (must sum to 1.0)
+  train_ratio: 0.9
+  validation_ratio: 0.05
+  test_ratio: 0.05
+  # Subset for testing (set to null to use full dataset)
+  # RECOMMENDATION: Use 1-2M samples for optimal speed/performance balance
+  # Full 7.6M dataset shows diminishing returns beyond 2M
+  max_train_samples: 2000000  # 2M samples - optimal for 8B model (~2.5 hrs training)
+  # Other options: 1000000 (~1.5 hrs), 3000000 (~4 hrs), null (full 7.6M, ~9 hrs)
+  max_eval_samples: 10000  # Keep manageable
+  max_test_samples: 10000
+  shuffle_seed: 42
+  streaming: false  # Set to true for very large datasets
+
+# ==================== Tokenization Configuration ====================
+tokenization:
+  max_length: 256  # ✅ FURTHER OPTIMIZED: 256 tokens for speed + memory relief (was 384)
+  # Binary classification rarely needs >256; huge speedup + prevents OOM spikes
+  padding: false  # CRITICAL: Use dynamic padding in data collator (10-20x faster!)
+  truncation: true
+  add_prefix_space: true
+  # Post-tokenization filtering (cuts long-tail batches)
+  filter_long_sequences: true  # ✅ Drop sequences that hit max_length (top 5%)
+  filter_length_threshold: 256  # Drop sequences >= this length (saves ~1.3x speedup)
+
+# ==================== Quantization Configuration ====================
+quantization:
+  enabled: true  # Set to false for full precision training
+  load_in_4bit: true  # Use 4-bit quantization (recommended for A100)
+  load_in_8bit: false  # Use 8-bit quantization (mutually exclusive with 4-bit)
+  bnb_4bit_quant_type: "nf4"  # Options: "nf4", "fp4"
+  bnb_4bit_use_double_quant: true
+  bnb_4bit_compute_dtype: "bfloat16"  # Options: "float16", "bfloat16", "float32"
+
+# ==================== PEFT/LoRA Configuration ====================
+peft:
+  enabled: true  # Set to false for full fine-tuning across all layers
+  # LoRA parameters
+  lora_r: 16  # LoRA rank (8, 16, 32, 64) - higher = more parameters
+  lora_alpha: 32  # LoRA alpha (typically 2x rank)
+  lora_dropout: 0.05
+  bias: "none"  # Options: "none", "all", "lora_only"
+  task_type: "SEQ_CLS"
+  # Target modules for Qwen3 (attention + FFN projection layers)
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+  # Optional: add more modules like "embed_tokens", "lm_head"
+  modules_to_save: null  # e.g., ["classifier"] to train classifier fully
+
+# ==================== Training Arguments ====================
+training:
+  output_dir: "./output/qwen2.5-1.5b-ai-detection"
+  num_train_epochs: 3
+  
+  # Batch size (1.5B model - conservative for safety)
+  per_device_train_batch_size: 32  # Reduced to avoid OOM
+  per_device_eval_batch_size: 32
+  gradient_accumulation_steps: 8  # Effective batch = 32*8 = 256 (same total)
+  # Start conservative, can increase later if stable
+  
+  gradient_checkpointing: false  # Disable for speed (1.5B fits in memory easily)
+  
+  # Learning rate scaled for effective batch 256 (1e-4 baseline for eff-64)
+  # Formula: lr = 1e-4 × (eff_batch / 64) = 1e-4 × (256/64) = 4e-4
+  # Conservative approach: use 1e-4 to 2e-4 for LoRA
+  learning_rate: 1.0e-4  # Conservative for eff-256; increase to 2e-4 if stable
+  weight_decay: 0.01
+  warmup_ratio: 0.05  # 3-5% warmup for stability
+  lr_scheduler_type: "cosine"  # Options: "linear", "cosine", "constant"
+  
+  # Evaluation and saving
+  # Note: With large eval set (383k samples), use epoch-based eval to avoid overhead
+  # Quick eval feature can be implemented later for more frequent feedback
+  eval_strategy: "epoch"  # Evaluate once per epoch (simple, efficient)
+  # For more frequent evals, set to "steps" and adjust eval_steps
+  eval_steps: 15000  # Only used if eval_strategy="steps"
+  save_strategy: "epoch"  # Save at end of each epoch
+  save_steps: 15000  # Only used if save_strategy="steps"
+  save_total_limit: 3  # Keep only 3 best checkpoints
+  load_best_model_at_end: true
+  metric_for_best_model: "eval_balanced_accuracy"  # Main metric for checkpoint selection
+  greater_is_better: true
+  
+  # Logging (reduced overhead for speed)
+  logging_steps: 200  # ✅ Less frequent logging (was 50) reduces Python I/O overhead
+  logging_dir: "./logs"
+  report_to: "none"  # ✅ Disable for max speed (was "wandb")
+  
+  # Weights & Biases Configuration
+  run_name: null  # Auto-generated if null (e.g., "qwen3-8b-ai-detection-2024-11-06-08-30")
+  # Set a custom run name: "qwen3-8b-batch32-lr1e4-run1"
+  
+  # Mixed precision training (BF16 for A100 Ampere architecture)
+  # ✅ CRITICAL: Match training precision with quantization compute dtype (bfloat16)
+  fp16: false  # Disable FP16 to avoid dtype conversion overhead
+  bf16: true   # Use BF16 end-to-end on A100 (better stability + faster kernels)
+  
+  # Optimization (A100 Ampere-optimized)
+  optim: "adamw_torch_fused"  # ✅ Fused Adam for A100 speed (was paged_adamw_8bit)
+  # Faster kernels on Ampere; memory is fine with 4-bit+LoRA
+  max_grad_norm: 1.0
+  
+  # Data loading (OPTIMIZED for container environments)
+  dataloader_num_workers: 6  # ✅ Reduced to 6 to avoid IPC/shared memory contention in Docker/RunPod
+  # For RunPod: Launch with --ipc=host or --shm-size=16g to increase shared memory
+  dataloader_pin_memory: true
+  dataloader_persistent_workers: true  # ✅ Keep workers alive across iterations (reduces overhead)
+  group_by_length: false  # ✅ DISABLED: Sorting 2M samples per epoch is too slow; dynamic padding handles this
+  
+  # Misc
+  seed: 42
+  remove_unused_columns: false
+  push_to_hub: false  # Set to true to push to HuggingFace Hub
+  hub_model_id: null  # e.g., "username/model-name"
+  hub_token: null  # HuggingFace token
+
+# ==================== Early Stopping ====================
+early_stopping:
+  enabled: true
+  patience: 3  # Number of eval steps with no improvement
+  threshold: 0.001  # Minimum change to qualify as improvement
+
+# ==================== Class Weights ====================
+class_weights:
+  enabled: true  # Use class weights to handle imbalance
+  method: "inverse_frequency"  # Options: "inverse_frequency", "manual"
+  manual_weights: null  # e.g., [0.4, 0.6] for manual specification
+
+# ==================== Data Collator ====================
+data_collator:
+  type: "DataCollatorWithPadding"  # Options: "DataCollatorWithPadding", "default"
+  padding: true
+  pad_to_multiple_of: 8  # Pad to multiple of 8 for tensor cores
+
+# ==================== Evaluation Configuration ====================
+evaluation:
+  run_pre_training_eval: true  # Run evaluation before training (baseline)
+  run_post_training_eval: true  # Run evaluation after training
+  
+  # Pre-training evaluation (baseline - use small subset for speed)
+  pre_training_eval_samples: 500  # Very quick baseline (~1 min)
+  # Set to null to use full test set (slow, ~5-10 min for 10k samples)
+  
+  # Quick evaluation subset (for frequent checks during training)
+  # Sample ~500 sequences per domain from eval set for fast feedback
+  use_quick_eval: true  # Enable quick evaluation subset
+  quick_eval_samples_per_domain: 500  # Sample size per domain (if domain info available)
+  quick_eval_total_samples: 5000  # Total samples if domain info not available
+  
+  # Full evaluation (run at end of each epoch)
+  full_eval_at_epoch_end: false  # ✅ DISABLED: Use quick_eval during training, save ~1h per epoch
+  # Full eval only runs after final epoch
+  
+  # Metrics to compute
+  compute_metrics:
+    - "accuracy"
+    - "balanced_accuracy"
+    - "precision"
+    - "recall"
+    - "f1"
+    - "confusion_matrix"
+    - "classification_report"
+  # Save predictions
+  save_predictions: true
+  predictions_file: "predictions.csv"
+
+# ==================== Hardware Configuration ====================
+hardware:
+  device_map: "auto"  # Automatically map model to available devices
+  max_memory: null  # e.g., {0: "40GB"} for specific GPU memory limit
+  offload_folder: null  # Folder for CPU offloading if needed
+
+# ==================== Performance Optimizations ====================
+performance:
+  # Flash Attention 2 (15-25% faster on A100, requires flash-attn package)
+  use_flash_attention_2: true  # ✅ Enable if available (auto-fallback if not)
+  # TensorFloat-32 (faster matmul on Ampere A100)
+  use_tf32: true  # ✅ Enable TF32 for faster computation
+  # Shared memory warning
+  # IMPORTANT: Launch RunPod/Docker with --ipc=host OR --shm-size=16g
+  # Small shared memory causes dataloader workers to serialize (2x slower!)
+
+# ==================== Miscellaneous ====================
+misc:
+  cache_dir: null  # Directory to cache downloaded models/datasets
+  trust_remote_code: true  # Required for some models
+  use_fast_tokenizer: true
+  resume_from_checkpoint: null  # Path to checkpoint to resume training
+  
+  # Dataset caching (saves hours on re-runs!)
+  save_tokenized_datasets: true  # Save tokenized data to disk
+  tokenized_cache_dir: "./tokenized_cache"  # Where to save/load tokenized datasets
+  force_retokenize: false  # ✅ Cache rebuilt with max_length=256, now using cache for speed
+  # Set to true only if you change tokenization parameters
+  
+  # Sampled dataset caching (skip sampling on re-runs)
+  save_sampled_datasets: true  # Save sampled datasets before tokenization
+  sampled_cache_dir: "./sampled_cache"  # Where to save/load sampled datasets
+  force_resample: false  # Set to true to ignore sampled cache and re-sample
+
+# ==================== Weights & Biases ====================
+wandb:
+  enabled: false  # ✅ DISABLED for maximum speed (was true)
+  project: "qwen-ai-detection"  # Your W&B project name
+  entity: null  # Your W&B username/team (null = default)
+  tags:  # Tags for organizing runs
+    - "qwen2.5-1.5b"
+    - "ai-detection"
+    - "lora"
+    - "binary-classification"
+  notes: "Qwen2.5-1.5B (base) fine-tuning for AI/Human text detection - optimized for speed"
+  # What to log
+  log_model: "end"  # Options: "end" (save at end), "checkpoint" (save all), false (don't save)
+  watch: false  # ✅ DISABLED gradient watching for speed (was "gradients")
+
